@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mobaflash — етап 1 (лише читання)</title>
+<style>
+  body { font: 16px/1.4 system-ui, sans-serif; margin: 0; padding: 12px; background: #111; color: #eee; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .note { background: #233; border-left: 4px solid #4aa; padding: 8px; margin: 8px 0; font-size: 14px; }
+  button { font-size: 17px; padding: 12px 14px; margin: 4px 4px 4px 0; border: 0; border-radius: 8px; background: #2a6; color: #fff; }
+  button.alt { background: #456; }
+  button:disabled { opacity: .4; }
+  #sum { font-size: 15px; margin: 8px 0; }
+  #sum td { padding: 2px 10px 2px 0; vertical-align: top; }
+  #log { white-space: pre-wrap; font: 12px/1.35 ui-monospace, Consolas, monospace; background: #000; padding: 8px; border-radius: 6px; max-height: 55vh; overflow: auto; }
+</style>
+</head>
+<body>
+<h1>mobaflash 0.1 — етап 1</h1>
+<div class="note">
+  Лише читання. Сторінка нічого не прошиває.<br>
+  Для M12 HD вона надсилає дві команди-запити: інформація (0x84) і заряд (0x31).<br>
+  Для інших контролерів вона лише читає список сервісів.
+</div>
+<div>
+  <button id="bConn">Підключити Mobapad</button>
+  <button id="bAll" class="alt">Усі пристрої</button>
+  <button id="bDisc" class="alt" disabled>Відключити</button>
+  <button id="bCopy" class="alt">Копіювати лог</button>
+</div>
+<table id="sum"></table>
+<div id="log"></div>
+
+<script>
+// CORE-BEGIN (pure functions, tested by web/test_core.js under node)
+// Ported from source/krproto.c and the author's mobapad.py / otaflash.py.
+function krFrame(cmd, content, sn) {
+  // [len = content + 3, cmd, content..., sn]
+  return Uint8Array.from([content.length + 3, cmd, ...content, sn & 0xff]);
+}
+function parseBattery(f) {
+  if (!f || f.length < 7) return null;
+  return { percent: f[5], charging: f[3] !== 0, low: f[6] !== 0 };
+}
+function parseInfo(f) {
+  // otaflash.py handle_info: offsets are into the hex of the whole frame.
+  if (!f || f.length < 18) return null;
+  const h = toHex(f, '');
+  return { project: h.slice(8, 14), protocol: h.slice(14, 20), fw: h.slice(20, 28), hw: h.slice(28, 34) };
+}
+function fwText(fwHex) {
+  // "00000033" -> "0.33"
+  return '0.' + fwHex.slice(6, 8);
+}
+function halfOf(name) {
+  const m = /M12-HD-([LR])/i.exec(name || '');
+  return m ? m[1].toUpperCase() : '';
+}
+function isM12(name) { return /M12-HD/i.test(name || ''); }
+function toHex(b, sep = ' ') { return Array.from(b, x => x.toString(16).padStart(2, '0')).join(sep); }
+function uuidShort(u) {
+  const m = /^0000([0-9a-f]{4})-0000-1000-8000-00805f9b34fb$/i.exec(u);
+  return m ? m[1].toLowerCase() : u.toLowerCase();
+}
+if (typeof module !== 'undefined') module.exports = { krFrame, parseBattery, parseInfo, fwText, halfOf, isM12, toHex, uuidShort };
+// CORE-END
+</script>
+
+<script>
+// d7f010e0-…: GUESS for the M6 HD / S1 / M12-S config service (its characteristics d7f010e1/e2 are reported by
+// KickAssBR/moba-vibration-tool). Listed only so the survey can see it; nothing is written to it.
+const OPT = [0xff00, 0xff10, 0x180a, 0x1800, 0x180f, 'd7f010e0-660d-46e9-96c3-19c4148bdab5'];
+const DIS = { '2a29': 'виробник', '2a24': 'модель', '2a26': 'прошивка', '2a27': 'залізо', '2a28': 'програма', '2a50': 'PnP ID' };
+const $ = id => document.getElementById(id);
+let dev = null, t0 = 0, sn = 0, replies = [];
+
+function log(s) {
+  const t = t0 ? ((performance.now() - t0) / 1000).toFixed(2).padStart(7) + 's ' : '';
+  $('log').textContent += t + s + '\n';
+  $('log').scrollTop = 1e9;
+}
+function sum(k, v) {
+  const tr = document.createElement('tr');
+  tr.innerHTML = '<td></td><td></td>';
+  tr.children[0].textContent = k; tr.children[1].textContent = v;
+  $('sum').appendChild(tr);
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// The only write in this page. It refuses anything but FF01 and the two read-only queries.
+async function krSend(ff01, cmd, content) {
+  if (uuidShort(ff01.uuid) !== 'ff01' || (cmd !== 0x84 && cmd !== 0x31)) throw new Error('blocked write');
+  const f = krFrame(cmd, content, sn++);
+  log('-> ' + toHex(f));
+  replies = [];
+  await ff01.writeValueWithoutResponse(f);
+  for (let i = 0; i < 15; i++) {           // up to 1.5 s for a reply with reply[1] == cmd
+    await sleep(100);
+    const r = replies.find(x => x.length > 1 && x[1] === cmd);
+    if (r) return r;
+  }
+  return null;
+}
+
+async function survey(server) {
+  const svcs = await server.getPrimaryServices();
+  const map = {};
+  for (const s of svcs) {
+    const su = uuidShort(s.uuid);
+    map[su] = s;
+    log('service ' + su);
+    let chars = [];
+    try { chars = await s.getCharacteristics(); } catch (e) { log('  characteristics: ' + e.message); }
+    for (const c of chars) {
+      const p = Object.entries(c.properties).filter(([, v]) => v === true).map(([k]) => k).join(',');
+      log('  char ' + uuidShort(c.uuid) + '  [' + p + ']');
+    }
+  }
+  return map;
+}
+
+async function readDis(s) {
+  for (const [u, label] of Object.entries(DIS)) {
+    try {
+      const v = new Uint8Array((await (await s.getCharacteristic(parseInt(u, 16))).readValue()).buffer);
+      const text = u === '2a50' ? toHex(v) : new TextDecoder().decode(v).replace(/\0+$/, '');
+      log('180a ' + u + ' ' + label + ': ' + text + '  (' + toHex(v) + ')');
+      sum(label, text);
+    } catch (e) { /* characteristic absent */ }
+  }
+}
+
+async function run(all) {
+  $('sum').innerHTML = ''; $('log').textContent = ''; t0 = 0; sn = 0;
+  if (!navigator.bluetooth) { log('Цей браузер не має Web Bluetooth. Потрібен Chrome на Android або Windows.'); return; }
+  try {
+    dev = await navigator.bluetooth.requestDevice(all
+      ? { acceptAllDevices: true, optionalServices: OPT }
+      : { filters: [{ namePrefix: 'Mobapad' }, { namePrefix: 'MOBAPAD' }, { namePrefix: 'M12' }, { namePrefix: 'M6' }], optionalServices: OPT });
+  } catch (e) { log('Пристрій не обрано: ' + e.message); return; }
+  const name = dev.name || '';
+  log('device: "' + name + '"  id ' + dev.id);
+  sum('назва', name || '(немає)');
+  dev.addEventListener('gattserverdisconnected', () => { log('*** зв\'язок розірвано ***'); $('bDisc').disabled = true; });
+  t0 = performance.now();
+  log('connecting… (натисни кнопку на половинці, якщо вона спить)');
+  let server;
+  try { server = await dev.gatt.connect(); } catch (e) { log('connect failed: ' + e.message); return; }
+  $('bDisc').disabled = false;
+  log('connected');
+  try {
+    const map = await survey(server);
+    if (map['180a']) await readDis(map['180a']);
+    if (!isM12(name)) { log('Не M12 HD: команди не надсилаю, лише список сервісів.'); sum('результат', 'огляд готовий'); return; }
+    if (!map['ff00']) { log('Немає сервісу FF00.'); return; }
+    sum('половинка', halfOf(name) || '?');
+    const ff01 = await map['ff00'].getCharacteristic(0xff01);
+    const ff02 = await map['ff00'].getCharacteristic(0xff02);
+    ff02.addEventListener('characteristicvaluechanged', ev => {
+      const r = new Uint8Array(ev.target.value.buffer);
+      log('<- ' + toHex(r));
+      replies.push(r);
+    });
+    await ff02.startNotifications();       // the browser writes the CCCD itself
+    log('notifications on FF02');
+    await sleep(500);
+    const info = await krSend(ff01, 0x84, [0x01, 0x00]);
+    const pi = parseInfo(info);
+    if (pi) { sum('версія (0x84)', fwText(pi.fw) + '  fw ' + pi.fw); sum('project / protocol / hw', pi.project + ' / ' + pi.protocol + ' / ' + pi.hw); }
+    else sum('версія (0x84)', 'немає відповіді');
+    const bat = parseBattery(await krSend(ff01, 0x31, []));
+    sum('заряд', bat ? bat.percent + '%' + (bat.charging ? ', заряджається' : '') + (bat.low ? ', низький' : '') : 'немає відповіді');
+    sum('FF10 (оновлення)', map['ff10'] ? 'є' : 'немає');
+    log('done. Зв\'язок тримаю, поки не натиснеш «Відключити».');
+  } catch (e) { log('error: ' + e.message); }
+}
+
+$('bConn').onclick = () => run(false);
+$('bAll').onclick = () => run(true);
+$('bDisc').onclick = () => { if (dev && dev.gatt.connected) dev.gatt.disconnect(); };
+$('bCopy').onclick = () => navigator.clipboard.writeText($('sum').innerText + '\n\n' + $('log').textContent).then(() => log('(лог скопійовано)'));
+</script>
+</body>
+</html>
