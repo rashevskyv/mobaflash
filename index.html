@@ -3,25 +3,35 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>mobaflash — етап 1 (лише читання)</title>
+<!-- The only network access: the author's images, pinned by commit. No external scripts or CSS. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://raw.githubusercontent.com; base-uri 'none'; form-action 'none'">
+<title>mobaflash 0.2.0 — етап 2 (прошивка)</title>
 <style>
-  body { font: 16px/1.4 system-ui, sans-serif; margin: 0; padding: 12px; background: #111; color: #eee; }
+  body { overscroll-behavior-y: none; font: 16px/1.4 system-ui, sans-serif; margin: 0; padding: 12px; background: #111; color: #eee; }
   h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 14px 0 4px; }
   .note { background: #233; border-left: 4px solid #4aa; padding: 8px; margin: 8px 0; font-size: 14px; }
+  .danger { background: #311; border-left: 4px solid #d33; padding: 8px; margin: 8px 0; font-size: 15px; }
   button { font-size: 17px; padding: 12px 14px; margin: 4px 4px 4px 0; border: 0; border-radius: 8px; background: #2a6; color: #fff; }
   button.alt { background: #456; }
+  button.red { background: #c22; font-weight: bold; }
   button:disabled { opacity: .4; }
-  #sum { font-size: 15px; margin: 8px 0; }
-  #sum td { padding: 2px 10px 2px 0; vertical-align: top; }
+  select, input[type=text] { font-size: 17px; padding: 8px; max-width: 100%; }
+  #letter { width: 3em; text-align: center; text-transform: uppercase; }
+  #sum, #imgInfo { font-size: 15px; margin: 8px 0; }
+  #sum td, #imgInfo td { padding: 2px 10px 2px 0; vertical-align: top; word-break: break-all; }
+  #status { font-size: 16px; font-weight: bold; margin: 8px 0; white-space: pre-wrap; }
+  #status.bad { color: #f66; } #status.ok { color: #6d6; }
+  progress { width: 100%; height: 22px; }
   #log { white-space: pre-wrap; font: 12px/1.35 ui-monospace, Consolas, monospace; background: #000; padding: 8px; border-radius: 6px; max-height: 55vh; overflow: auto; }
 </style>
 </head>
 <body>
-<h1>mobaflash 0.1.1 — етап 1</h1>
+<h1>mobaflash 0.2.0 — етап 2</h1>
 <div class="note">
-  Лише читання. Сторінка нічого не прошиває.<br>
-  Для M12 HD вона надсилає дві команди-запити: інформація (0x84) і заряд (0x31).<br>
-  Для інших контролерів вона лише читає список сервісів.
+  Сторінка прошиває одну половинку Mobapad M12 HD через Bluetooth.<br>
+  Неправильний запис може зіпсувати контролер. Ти робиш це на власний ризик.<br>
+  Порядок: 1) Підключити. 2) Обрати образ. 3) Перевірка (без запису). 4) Ввести літеру і прошити.
 </div>
 <div>
   <button id="bConn">Підключити Mobapad</button>
@@ -29,12 +39,37 @@
   <button id="bDisc" class="alt" disabled>Відключити</button>
   <button id="bCopy" class="alt">Копіювати лог</button>
 </div>
+
+<h2>Образ</h2>
+<div>
+  <select id="selImg" disabled><option value="">— спершу підключи половинку —</option></select>
+</div>
+<div><label>Свій файл: <input type="file" id="fileImg" accept=".bin,application/octet-stream"></label></div>
+<table id="imgInfo"></table>
+<label id="unkBox" hidden><input type="checkbox" id="unkOk"> Я розумію: файл не з репозиторію автора. Я сам перевірив його SHA-256.</label>
+
+<h2>Перевірка</h2>
+<button id="bDry">Перевірка (без запису)</button>
+
+<div class="danger">
+  <b>Прошивка.</b> Не закривай вкладку і не блокуй екран.<br>
+  Тримай половинку поруч із телефоном. Заряд має бути 50 % або більше.<br>
+  <label>Введи літеру половинки (L або R): <input type="text" id="letter" maxlength="1" autocomplete="off" autocapitalize="characters" spellcheck="false"></label><br>
+  <button id="bFlash" class="red" disabled>ПРОШИТИ</button>
+  <div id="flashHint"></div>
+</div>
+
+<progress id="prog" max="1" value="0" hidden></progress>
+<div id="progTxt"></div>
+<div id="status"></div>
 <table id="sum"></table>
 <div id="log"></div>
 
 <script>
 // CORE-BEGIN (pure functions, tested by web/test_core.js under node)
-// Ported from source/krproto.c and the author's mobapad.py / otaflash.py.
+// Ported from source/krproto.c and the author's mobapad.py / otaflash.py / jlfw.py
+// (github.com/lonsdaleite/mobapad-custom-fw @ 31a668f9; otaflash.py and jlfw.py are the same as at e11a6b67).
+// Line numbers "otaflash.py:N" / "jlfw.py:N" refer to that commit.
 function krFrame(cmd, content, sn) {
   // [len = content + 3, cmd, content..., sn]
   return Uint8Array.from([content.length + 3, cmd, ...content, sn & 0xff]);
@@ -54,8 +89,8 @@ function fwText(fwHex) {
   return '0.' + fwHex.slice(6, 8);
 }
 function halfOf(name) {
-  const m = /M12-HD-([LR])/i.exec(name || '');
-  return m ? m[1].toUpperCase() : '';
+  const m = /M12-HD-([LR])/.exec(name || '');   // case-sensitive, like otaflash.py:243
+  return m ? m[1] : '';
 }
 function isM12(name) { return /M12-HD/i.test(name || ''); }
 function toHex(b, sep = ' ') { return Array.from(b, x => x.toString(16).padStart(2, '0')).join(sep); }
@@ -63,7 +98,304 @@ function uuidShort(u) {
   const m = /^0000([0-9a-f]{4})-0000-1000-8000-00805f9b34fb$/i.exec(u);
   return m ? m[1].toLowerCase() : u.toLowerCase();
 }
-if (typeof module !== 'undefined') module.exports = { krFrame, parseBattery, parseInfo, fwText, halfOf, isM12, toHex, uuidShort };
+function hex0x(n) { return '0x' + n.toString(16); }
+function ascii(b) {
+  // like Python bytes.decode("ascii", "replace")
+  return Array.from(b, x => x < 0x80 ? String.fromCharCode(x) : '�').join('');
+}
+
+// ---- jlfw.py: cipher and header --------------------------------------------------------------
+const KEY = Uint8Array.from('0f3f7eddba74e8f1e2c4883143a74e9c3870c1a3468c181103060c183060e1c2'.match(/../g), h => parseInt(h, 16));
+
+function crc16(d) {
+  // jlfw.py:57 CRC-16/XMODEM: poly 0x1021, init 0, no reflection, no final xor.
+  let crc = 0;
+  for (let i = 0; i < d.length; i++) {
+    crc ^= d[i] << 8;
+    for (let k = 0; k < 8; k++) crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+  }
+  return crc;
+}
+function lfsrBlock(blockIndex) {
+  // jlfw.py:65 the key-independent half of the pad for one 32-byte block.
+  let r = (blockIndex << 3) & 0xffff;
+  const out = new Uint8Array(32);
+  for (let c = 0; c < 32; c++) {
+    out[c] = r & 0xff;
+    r <<= 1;
+    if (r & 0x10000) r ^= 0x11021;
+  }
+  return out;
+}
+function xorImage(d) {
+  // jlfw.py:95 decrypt == encrypt: pad[i] = KEY[i % 32] ^ lfsr_block(i >> 5)[i % 32]
+  const out = new Uint8Array(d.length);
+  for (let b = 0; b * 32 < d.length; b++) {
+    const ks = lfsrBlock(b);
+    for (let c = 0; c < 32 && b * 32 + c < d.length; c++) out[b * 32 + c] = d[b * 32 + c] ^ ks[c] ^ KEY[c];
+  }
+  return out;
+}
+function isPlain(d) { return d.length >= 29 && ascii(d.subarray(16, 29)) === 'app_area_head'; }
+
+function parseEntry(pt, off) {
+  // jlfw.py:108 <H w0, <H w1, <I addr, <I size, <H flags, <H index, 16s name
+  if (off + 32 > pt.length) throw new Error('header entry at ' + hex0x(off) + ' is cut off');
+  const v = new DataView(pt.buffer, pt.byteOffset + off, 32);
+  const nb = pt.subarray(off + 16, off + 32);
+  const z = nb.indexOf(0);
+  return { w0: v.getUint16(0, true), w1: v.getUint16(2, true), addr: v.getUint32(4, true), size: v.getUint32(8, true),
+           flags: v.getUint16(12, true), index: v.getUint16(14, true), name: ascii(z < 0 ? nb : nb.subarray(0, z)) };
+}
+function entries(pt) {
+  // jlfw.py:114
+  const limit = pt.length >= 55 && ascii(pt.subarray(48, 55)) === 'app.bin' ? parseEntry(pt, 32).addr : 0x120;
+  const out = [];
+  for (let off = 0; off < limit; off += 32) {
+    if (off + 16 >= pt.length) throw new Error('header entry at ' + hex0x(off) + ' is cut off');
+    if (pt[off + 16] === 0xff) break;
+    const d = parseEntry(pt, off);
+    d.off = off;
+    out.push(d);
+  }
+  return out;
+}
+function areaExtent(pt) {
+  // jlfw.py:128
+  const head = parseEntry(pt, 0);
+  return 32 < head.size && head.size <= pt.length ? head.size : pt.length;
+}
+
+// ---- otaflash.py: image checks -----------------------------------------------------------------
+function findHalf(plain) {
+  // otaflash.py:74 re.search(rb"Mobapad M12-HD-([LR])", plain): the first match decides.
+  const pre = Array.from('Mobapad M12-HD-', ch => ch.charCodeAt(0));
+  outer: for (let i = 0; i + pre.length < plain.length; i++) {
+    for (let j = 0; j < pre.length; j++) if (plain[i + j] !== pre[j]) continue outer;
+    const x = plain[i + pre.length];
+    if (x === 0x4c) return 'L';
+    if (x === 0x52) return 'R';
+  }
+  return '';
+}
+function loadImage(data) {
+  // otaflash.py:65 -> {cipher, plain, half}; accepts the encrypted .bin or the plaintext.
+  let plain, cipher;
+  if (isPlain(data)) { plain = data; cipher = xorImage(data); } else { plain = xorImage(data); cipher = data; }
+  if (!isPlain(plain)) throw new Error('not an M12 HD firmware image');
+  const half = findHalf(plain);
+  if (!half) throw new Error("no 'Mobapad M12-HD-L/R' marker; refusing to flash an unknown image");
+  return { cipher, plain, half };
+}
+function checkImage(plain) {
+  // otaflash.py:80 every header CRC must verify. Same messages as the Python.
+  const problems = [];
+  const extent = areaExtent(plain);
+  for (const d of entries(plain)) {
+    if (crc16(plain.subarray(d.off + 2, d.off + 32)) !== d.w0) problems.push(d.name + ': header CRC w0 mismatch');
+    if (d.name === 'app_area_head') {
+      if (crc16(plain.subarray(32, extent)) !== d.w1) problems.push('app_area_head: area CRC w1 mismatch');
+    } else if ((d.flags & 0xff00) === 0xff00) {   // parentheses: in JS === binds tighter than &
+      if (d.addr + d.size > plain.length) problems.push(d.name + ': extends past end of file');
+      else if (crc16(plain.subarray(d.addr, d.addr + d.size)) !== d.w1) problems.push(d.name + ': data CRC w1 mismatch');
+    }
+  }
+  if (extent !== plain.length) {
+    problems.push('declared area extent ' + hex0x(extent) + ' is not the file length ' + hex0x(plain.length) +
+                  '; bytes outside it are covered by no checksum');
+  }
+  return problems;
+}
+
+// ---- otaflash.py: framing and the OTA run ------------------------------------------------------
+const ATT_PAYLOAD = 20, OBSERVED_BLOCK = 400, MIN_BATTERY = 50;   // otaflash.py:57-60
+const CMD_READY = 0x50, CMD_BLOCK = 0x51, CMD_PROGRESS = 0x52, CMD_DONE = 0x53;
+
+function otaFrame(cmd, content = []) {
+  // otaflash.py:106 [total_len, id_lo, id_hi, content...], no SN byte
+  const total = content.length + 3;
+  if (total > 0xff) throw new Error('OTA frame longer than the length byte can express');
+  return Uint8Array.from([total, cmd & 0xff, (cmd >> 8) & 0xff, ...content]);
+}
+function readyContent(cipher) {
+  // otaflash.py:113 [crc16(ciphertext) BE16, len BE24]
+  const crc = crc16(cipher), n = cipher.length;
+  if (n > 0xffffff) throw new Error('image longer than the 24-bit length field');   // stricter than the Python
+  return Uint8Array.from([crc >> 8, crc & 0xff, (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
+}
+function blockCount(n, block) { return Math.ceil(n / block); }
+function blockSizeOk(b) { return ATT_PAYLOAD <= b && b <= 4096 && b % ATT_PAYLOAD === 0; }   // otaflash.py:360
+function be(b) { let n = 0; for (const x of b) n = n * 256 + x; return n; }
+function matchReply(body, cmd) {
+  // otaflash.py:169 `body[1] | body[2] << 8 == cmd` (Python precedence). Content = body[3:].
+  return body.length >= 3 && (body[1] | (body[2] << 8)) === cmd ? body.slice(3) : null;
+}
+function ackProblem(ack, sent) {
+  // otaflash.py:389-392 status must be 0 and the device's received count must equal what was sent.
+  if (ack.length < 5) return 'short 0x52 notification: ' + toHex(ack);
+  const status = ack[0], got = be(ack.subarray(1, 5));
+  if (status !== 0 || got !== sent) return 'device reports status ' + hex0x(status) + ', ' + got + ' bytes received, after ' + sent + ' sent';
+  return null;
+}
+
+// Notification queue with the semantics of OtaLink.await_reply (otaflash.py:151): FF11 frames echoing
+// `cmd` are returned; everything else (FF02 KR events, other FF11 frames) is dropped into lastOther.
+// Notifications that arrived before a link loss are still delivered first (att_bleak.py:75).
+function makeReplyQueue(now) {
+  const q = [];
+  let wake = null, lost = null;
+  const rq = {
+    lastOther: null,
+    push(src, bytes) { q.push({ src, bytes }); if (wake) wake(); },
+    lose(why) { lost = why || 'link lost'; if (wake) wake(); },
+    clear() { q.length = 0; lost = null; rq.lastOther = null; },
+    async wait(cmd, ms) {
+      rq.lastOther = null;
+      const end = now() + ms;
+      for (;;) {
+        while (q.length) {
+          const e = q.shift();
+          const c = e.src === 'ff11' ? matchReply(e.bytes, cmd) : null;
+          if (c !== null) return c;
+          rq.lastOther = e.bytes;
+        }
+        if (lost) throw new Error('link lost: ' + lost);
+        const left = end - now();
+        if (left <= 0) return null;
+        await new Promise(r => { const t = setTimeout(r, left); wake = () => { clearTimeout(t); r(); }; });
+        wake = null;
+      }
+    },
+  };
+  return rq;
+}
+
+// cmd_flash from the subscription on (otaflash.py:335-411). `io` does the radio work:
+// subscribeCtrl, writeCtrl(frame) -> FF11, writeData(<=20 bytes) -> FF12, awaitReply(cmd, ms),
+// lastOther(), connected(), sleep(ms), now(), log(s), progress(sent, total, block, t0).
+// Every write is awaited. Any error carries .phase: 'pre' (nothing sent), 'after50' (0x50 went out:
+// the half may hold a partial image) or 'after53' (whole image sent, 0x53 outstanding or refused).
+async function otaRun(io, cipher, dry, opt) {
+  const T = Object.assign({ settle: 2000, control: 5000, ack: 5000, done: 15000 }, opt || {});
+  const f50 = otaFrame(CMD_READY, readyContent(cipher)), f51 = otaFrame(CMD_BLOCK), f53 = otaFrame(CMD_DONE);
+  const H = b => (b && b.length ? toHex(b).toUpperCase() : '(nothing)');
+  if (dry) {   // otaflash.py:336-371: print, write nothing, subscribe to nothing
+    io.log('DRY RUN — nothing is written.');
+    io.log('  would subscribe: FF11 notifications');
+    io.log('  would send FF11 ' + H(f50));
+    io.log('  would send FF11 ' + H(f51));
+    io.log('  would stream ' + cipher.length + ' bytes to FF12 in ' + blockCount(cipher.length, OBSERVED_BLOCK) +
+           ' blocks of ' + OBSERVED_BLOCK + ' (block size comes from the 0x51 reply), 20-byte writes, waiting for a 0x52 after each');
+    io.log('  would send FF11 ' + H(f53));
+    return { dry: true };
+  }
+  let phase = 'pre';
+  const fail = msg => { const e = new Error(msg); e.phase = phase; throw e; };
+  try {
+    await io.subscribeCtrl();                       // otaflash.py:340
+    await io.sleep(T.settle);                       // otaflash.py:341-342: the app leaves ~5 s, the author keeps 2 s
+    if (!io.connected()) fail('link dropped before 0x50. Nothing was written.');
+    phase = 'after50';                              // from here on a failure may leave a partial image
+    await io.writeCtrl(f50);                        // otaflash.py:344
+    let r = await io.awaitReply(CMD_READY, T.control);
+    if (r === null) fail('no answer to 0x50 (last other notification: ' + H(io.lastOther()) + ').');
+    io.log('0x50 reply: ' + H(r));
+    if (r.length < 1 || r[0] !== 0) fail('the device rejected the OTA-ready frame.');
+    await io.writeCtrl(f51);                        // otaflash.py:353
+    r = await io.awaitReply(CMD_BLOCK, T.control);
+    if (r === null || r.length < 2) fail('no usable answer to 0x51: ' + H(r) + '.');
+    const block = be(r.subarray(0, 2));
+    io.log('0x51 reply: ' + H(r) + ' -> block size ' + block);
+    if (!blockSizeOk(block)) fail('block size ' + block + ' is outside anything seen; refusing to continue.');
+    if (block !== OBSERVED_BLOCK) io.log('  (differs from the ' + OBSERVED_BLOCK + ' observed on the vendor app; continuing)');
+
+    const t0 = io.now();
+    let sent = 0;
+    while (sent < cipher.length) {                  // otaflash.py:375-398
+      const chunk = cipher.subarray(sent, sent + block);
+      for (let i = 0; i < chunk.length; i += ATT_PAYLOAD) await io.writeData(chunk.slice(i, i + ATT_PAYLOAD));
+      const ack = await io.awaitReply(CMD_PROGRESS, T.ack);
+      if (ack === null) fail('no 0x52 progress notification after byte ' + (sent + chunk.length) + ' of ' + cipher.length +
+                             ' (last other notification: ' + H(io.lastOther()) + ').');
+      sent += chunk.length;
+      const bad = ackProblem(ack, sent);
+      if (bad) fail(bad + '.');
+      if (sent === chunk.length) io.log('first 0x52: ' + H(ack));
+      if (Math.floor(sent / block) % 25 === 0 || sent === cipher.length) {
+        io.log('  ' + sent + '/' + cipher.length + ' (' + (100 * sent / cipher.length).toFixed(1) + '%)');
+      }
+      io.progress(sent, cipher.length, block, t0);
+    }
+    phase = 'after53';
+    await io.writeCtrl(f53);                        // otaflash.py:401
+    r = await io.awaitReply(CMD_DONE, T.done);
+    if (r === null) fail('the image was sent but the device did not answer 0x53.');
+    io.log('0x53 reply: ' + H(r));
+    if (r.length < 1 || r[0] !== 0) fail('the device answered 0x53 with a non-zero status; it may have rejected the image.');
+    return { dry: false, sent, ms: io.now() - t0 };
+  } catch (e) {
+    if (!e.phase) e.phase = phase;
+    throw e;
+  }
+}
+
+// ---- page gates --------------------------------------------------------------------------------
+// Web Bluetooth gives no ATT handles, so otaflash.py's "FF10 spans exactly 6 handles" (otaflash.py:136)
+// cannot be checked. Instead the characteristic SET of FF00 and FF10 must be exactly what att.py
+// Handles / OtaHandles assume, with the properties this page uses.
+const NEED = {
+  ff00: { ff01: ['writeWithoutResponse'], ff02: ['notify'] },
+  ff10: { ff11: ['writeWithoutResponse', 'notify'], ff12: ['writeWithoutResponse'] },
+};
+const PROPS = ['broadcast', 'read', 'writeWithoutResponse', 'write', 'notify', 'indicate',
+               'authenticatedSignedWrites', 'reliableWrite', 'writableAuxiliaries'];
+function propList(p) { return PROPS.filter(k => p && p[k] === true); }   // BluetoothCharacteristicProperties has no own properties
+function gattProblems(sets) {
+  // sets: { ff00: [{uuid, props: [...]}], ff10: [...] }
+  const out = [];
+  for (const svc of Object.keys(NEED)) {
+    const got = sets[svc];
+    if (!got) { out.push('немає сервісу ' + svc.toUpperCase()); continue; }
+    const have = got.map(c => c.uuid).sort().join(','), want = Object.keys(NEED[svc]).sort().join(',');
+    if (have !== want) { out.push(svc.toUpperCase() + ': характеристики [' + have + '], очікую [' + want + ']'); continue; }
+    for (const c of got) for (const p of NEED[svc][c.uuid]) if (!c.props.includes(p)) out.push(c.uuid.toUpperCase() + ': немає властивості ' + p);
+  }
+  return out;
+}
+function preflightProblems(a) {
+  // otaflash.py:319-332 without --force-half / --skip-battery: the page has no overrides.
+  const out = [];
+  const name = a.gattName || a.advName || '';    // otaflash.py:234-238: the GATT name wins when readable
+  const h = halfOf(name), h2 = halfOf(a.advName);
+  if (!h) out.push('не можу прочитати, яка це половинка (назва "' + name + '")');
+  else if (h !== a.imageHalf) out.push('образ для половинки ' + a.imageHalf + ', а підключена половинка ' + h);
+  if (h && h2 && h !== h2) out.push('назва GATT каже ' + h + ', а реклама каже ' + h2);   // stricter than the Python
+  if (!a.battery) out.push('не можу прочитати заряд');
+  else if (a.battery.percent < MIN_BATTERY) out.push('заряд ' + a.battery.percent + ' %, треба ' + MIN_BATTERY + ' % або більше');
+  return out;
+}
+
+// The six images of the author's repository at a pinned commit. SHA-256 of the files as served.
+const REPO = 'lonsdaleite/mobapad-custom-fw';
+const REPO_SHA = '31a668f9800c98574d5b5279f9238db2120c4a4d';
+const KNOWN_IMAGES = [
+  { name: 'M12-HD-L-0.33-axisusb-autoconnect.bin', half: 'L', size: 415072, sha256: 'a55ee4a95bf87a0e454275e42da84e6f5c05f6d85b2fba7ead34445df32f168c' },
+  { name: 'M12-HD-L-0.33-axisusb.bin',             half: 'L', size: 415072, sha256: 'bfaf65e9f4ce6bcd3771d72174076a908e3d3f717c61f7adcd4895b1b2f0be80' },
+  { name: 'M12-HD-L-0.33-switch2-native-v3.bin',   half: 'L', size: 419232, sha256: 'ec34a15ddb5a0b556f4a327b302356f1eec3008715d708c367bb618939b3d723' },
+  { name: 'M12-HD-R-0.33-axisusb-autoconnect.bin', half: 'R', size: 418172, sha256: '727b647fe8882c350f52b0f97811110b5f5bfbc92d25a442b32ccabe20fba13a' },
+  { name: 'M12-HD-R-0.33-axisusb.bin',             half: 'R', size: 418172, sha256: 'e5cb87dd7c3c6b82ef6c745ce21598d8074b0c76f443ee905d209dff7e75e877' },
+  { name: 'M12-HD-R-0.33-switch2-native-v3.bin',   half: 'R', size: 425852, sha256: '69d977902b39be9d60d9fd6f29e71fdabff65dda214292e24a9f6a527f76821e' },
+];
+function imageUrl(name) { return 'https://raw.githubusercontent.com/' + REPO + '/' + REPO_SHA + '/firmware/custom/' + name; }
+function knownBySha(sha) { return KNOWN_IMAGES.find(k => k.sha256 === sha) || null; }
+async function sha256Hex(bytes) { return toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), ''); }
+
+if (typeof module !== 'undefined') module.exports = {
+  krFrame, parseBattery, parseInfo, fwText, halfOf, isM12, toHex, uuidShort,
+  crc16, lfsrBlock, xorImage, isPlain, parseEntry, entries, areaExtent, findHalf, loadImage, checkImage,
+  otaFrame, readyContent, blockCount, blockSizeOk, matchReply, ackProblem, makeReplyQueue, otaRun,
+  propList, gattProblems, preflightProblems, KNOWN_IMAGES, REPO_SHA, imageUrl, knownBySha, sha256Hex,
+};
 // CORE-END
 </script>
 
@@ -73,7 +405,12 @@ if (typeof module !== 'undefined') module.exports = { krFrame, parseBattery, par
 const OPT = [0xff00, 0xff10, 0x180a, 0x1800, 0x180f, 'd7f010e0-660d-46e9-96c3-19c4148bdab5'];
 const DIS = { '2a29': 'виробник', '2a24': 'модель', '2a26': 'прошивка', '2a27': 'залізо', '2a28': 'програма', '2a50': 'PnP ID' };
 const $ = id => document.getElementById(id);
-let dev = null, t0 = 0, sn = 0, replies = [];
+let dev = null, t0 = 0, tLink = 0, sn = 0, replies = [];   // tLink: when gatt.connect() resolved
+let curHalf = '';          // half of the connected device, from the last probe
+let img = null;            // the chosen image, see setImage()
+let dryKey = '';           // dev.id + '|' + image SHA-256 of the dry run that passed in this tab
+let busy = false, flashing = false, armed = false, wakeLock = null;
+const otaQ = makeReplyQueue(() => performance.now());
 
 function log(s) {
   const t = t0 ? ((performance.now() - t0) / 1000).toFixed(2).padStart(7) + 's ' : '';
@@ -86,9 +423,11 @@ function sum(k, v) {
   tr.children[0].textContent = k; tr.children[1].textContent = v;
   $('sum').appendChild(tr);
 }
+function setStatus(text, cls) { $('status').textContent = text; $('status').className = cls || ''; }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+function evBytes(ev) { const v = ev.target.value; return new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)); }
 
-// The only write in this page. It refuses anything but FF01 and the two read-only queries.
+// The only KR write in this page. It refuses anything but FF01 and the two read-only queries.
 async function krSend(ff01, cmd, content) {
   if (uuidShort(ff01.uuid) !== 'ff01' || (cmd !== 0x84 && cmd !== 0x31)) throw new Error('blocked write');
   const f = krFrame(cmd, content, sn++);
@@ -105,19 +444,20 @@ async function krSend(ff01, cmd, content) {
 
 async function survey(server) {
   const svcs = await server.getPrimaryServices();
-  const map = {};
+  const map = {}, sets = {};
   for (const s of svcs) {
     const su = uuidShort(s.uuid);
-    map[su] = s;
+    map[su] = s; sets[su] = [];
     log('service ' + su);
     let chars = [];
     try { chars = await s.getCharacteristics(); } catch (e) { log('  characteristics: ' + e.message); }
     for (const c of chars) {
-      const p = Object.entries(c.properties).filter(([, v]) => v === true).map(([k]) => k).join(',');
-      log('  char ' + uuidShort(c.uuid) + '  [' + p + ']');
+      const props = propList(c.properties);
+      sets[su].push({ uuid: uuidShort(c.uuid), props, c });
+      log('  char ' + uuidShort(c.uuid) + '  [' + props.join(',') + ']');
     }
   }
-  return map;
+  return { map, sets };
 }
 
 async function readDis(s) {
@@ -131,67 +471,351 @@ async function readDis(s) {
   }
 }
 
-async function run(all) {
-  $('sum').innerHTML = ''; $('log').textContent = ''; t0 = 0; sn = 0;
-  if (!navigator.bluetooth) { log('Цей браузер не має Web Bluetooth. Потрібен Chrome на Android або Windows.'); return; }
-  try {
-    dev = await navigator.bluetooth.requestDevice(all
-      ? { acceptAllDevices: true, optionalServices: OPT }
-      : { filters: [{ namePrefix: 'Mobapad' }, { namePrefix: 'MOBAPAD' }, { namePrefix: 'M12' }, { namePrefix: 'M6' }], optionalServices: OPT });
-  } catch (e) { log('Пристрій не обрано: ' + e.message); return; }
-  const name = dev.name || '';
-  log('browser: ' + navigator.userAgent);
-  log('device: "' + name + '"  id ' + dev.id);
-  sum('назва', name || '(немає)');
-  dev.ongattserverdisconnected = () => { log('*** зв\'язок розірвано ***'); $('bDisc').disabled = true; };
-  t0 = performance.now();
+function setDevice(d) {
+  if (dev !== d) { dryKey = ''; curHalf = ''; fillSelect(); }
+  dev = d;
+  d.ongattserverdisconnected = () => {
+    if (d.gatt.connected) return;              // a late event from an older link
+    log('*** зв\'язок розірвано ***');
+    $('bDisc').disabled = true;
+    otaQ.lose('link closed by the device');
+  };
+}
+
+// Always a fresh link, like a new otaflash.py process. Retries are harmless: nothing is written yet.
+async function connectFresh() {
+  if (dev.gatt.connected) { log('closing the previous link'); dev.gatt.disconnect(); await sleep(1000); }
+  t0 = performance.now(); sn = 0;
   log('connecting… (натисни кнопку на половинці, якщо вона спить)');
   // A link that drops right after connect is retried: Android often fails the first try (GATT 133).
-  let server, map;
-  for (let a = 1; a <= 5 && !map; a++) {
+  for (let a = 1; a <= 5; a++) {
     try {
-      server = await dev.gatt.connect();
+      const server = await dev.gatt.connect();
+      tLink = performance.now();
       log('connected (спроба ' + a + ')');
       $('bDisc').disabled = false;
-      map = await survey(server);
-      if (!dev.gatt.connected) { map = null; throw new Error('зв\'язок упав під час огляду'); }
+      const s = await survey(server);
+      if (!dev.gatt.connected) throw new Error('зв\'язок упав під час огляду');
+      return s;
     } catch (e) {
       log('спроба ' + a + ': ' + e.message);
       if (dev.gatt.connected) dev.gatt.disconnect();
       await sleep(1500);
     }
   }
-  if (!map) { sum('результат', 'зв\'язок не тримається після 5 спроб'); return; }
-  try {
-    if (map['180a']) await readDis(map['180a']);
-    if (!isM12(name)) { log('Не M12 HD: команди не надсилаю, лише список сервісів.'); sum('результат', 'огляд готовий'); return; }
-    if (!map['ff00']) { log('Немає сервісу FF00.'); return; }
-    sum('половинка', halfOf(name) || '?');
-    const ff01 = await map['ff00'].getCharacteristic(0xff01);
-    const ff02 = await map['ff00'].getCharacteristic(0xff02);
-    ff02.addEventListener('characteristicvaluechanged', ev => {
-      const r = new Uint8Array(ev.target.value.buffer);
-      log('<- ' + toHex(r));
-      replies.push(r);
-    });
-    await ff02.startNotifications();       // the browser writes the CCCD itself
-    log('notifications on FF02');
-    await sleep(500);
-    const info = await krSend(ff01, 0x84, [0x01, 0x00]);
-    const pi = parseInfo(info);
-    if (pi) { sum('версія (0x84)', fwText(pi.fw) + '  fw ' + pi.fw); sum('project / protocol / hw', pi.project + ' / ' + pi.protocol + ' / ' + pi.hw); }
-    else sum('версія (0x84)', 'немає відповіді');
-    const bat = parseBattery(await krSend(ff01, 0x31, []));
-    sum('заряд', bat ? bat.percent + '%' + (bat.charging ? ', заряджається' : '') + (bat.low ? ', низький' : '') : 'немає відповіді');
-    sum('FF10 (оновлення)', map['ff10'] ? 'є' : 'немає');
-    log('done. Зв\'язок тримаю, поки не натиснеш «Відключити».');
-  } catch (e) { log('error: ' + e.message); }
+  return null;
 }
 
-$('bConn').onclick = () => run(false);
-$('bAll').onclick = () => run(true);
-$('bDisc').onclick = () => { if (dev && dev.gatt.connected) dev.gatt.disconnect(); };
-$('bCopy').onclick = () => navigator.clipboard.writeText($('sum').innerText + '\n\n' + $('log').textContent).then(() => log('(лог скопійовано)'));
+// GATT name (otaflash.py:234-238), FF02 notifications, KR 0x84 and 0x31 (otaflash.py:233, 254, 266).
+async function identify(s) {
+  let gattName = '';
+  if (s.map['1800']) {
+    try {
+      const v = await (await s.map['1800'].getCharacteristic(0x2a00)).readValue();
+      gattName = new TextDecoder().decode(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)).replace(/\0+$/, '').trim();
+      log('1800 2a00 name: "' + gattName + '"');
+    } catch (e) { log('1800 2a00: ' + e.message); }
+  }
+  const ff01 = s.sets.ff00.find(c => c.uuid === 'ff01').c, ff02 = s.sets.ff00.find(c => c.uuid === 'ff02').c;
+  // A property, not addEventListener: a reconnect may hand back the same object, and a second
+  // listener would deliver every notification twice.
+  ff02.oncharacteristicvaluechanged = ev => {
+    const r = evBytes(ev);
+    if (!armed) { log('<- ' + toHex(r)); replies.push(r); }   // during the transfer: no log rebuild per event
+    otaQ.push('ff02', r);
+  };
+  await ff02.startNotifications();       // the browser writes the CCCD itself
+  log('notifications on FF02');
+  await sleep(500);
+  const info = parseInfo(await krSend(ff01, 0x84, [0x01, 0x00]));
+  const bat = parseBattery(await krSend(ff01, 0x31, []));
+  if (info) {
+    sum('версія (0x84)', fwText(info.fw) + '  fw ' + info.fw + '  (після прошивки теж 0.33)');
+    sum('project / protocol / hw', info.project + ' / ' + info.protocol + ' / ' + info.hw);
+  } else sum('версія (0x84)', 'немає відповіді');
+  sum('заряд', bat ? bat.percent + '%' + (bat.charging ? ', заряджається' : '') + (bat.low ? ', низький' : '') : 'немає відповіді');
+  return { gattName, info, bat, ff01 };
+}
+
+// ---- stage 1 probe (read-only) -----------------------------------------------------------------
+async function probe(all) {
+  if (busy) return;
+  busy = true; refresh();
+  $('sum').innerHTML = ''; $('log').textContent = ''; t0 = 0; sn = 0; setStatus('');
+  try {
+    if (!navigator.bluetooth) { log('Цей браузер не має Web Bluetooth. Потрібен Chrome на Android або Windows.'); return; }
+    let d;
+    try {
+      d = await navigator.bluetooth.requestDevice(all
+        ? { acceptAllDevices: true, optionalServices: OPT }
+        : { filters: [{ namePrefix: 'Mobapad' }, { namePrefix: 'MOBAPAD' }, { namePrefix: 'M12' }, { namePrefix: 'M6' }], optionalServices: OPT });
+    } catch (e) { log('Пристрій не обрано: ' + e.message); return; }
+    setDevice(d);
+    const name = dev.name || '';
+    log('browser: ' + navigator.userAgent);
+    log('device: "' + name + '"  id ' + dev.id);
+    sum('назва', name || '(немає)');
+    const s = await connectFresh();
+    if (!s) { sum('результат', 'зв\'язок не тримається після 5 спроб'); return; }
+    if (s.map['180a']) await readDis(s.map['180a']);
+    if (!isM12(name)) { log('Не M12 HD: команди не надсилаю, лише список сервісів.'); sum('результат', 'огляд готовий'); return; }
+    const has = u => (s.sets.ff00 || []).some(c => c.uuid === u);
+    if (!has('ff01') || !has('ff02')) { log('Немає сервісу FF00 з FF01 і FF02.'); return; }
+    const id = await identify(s);
+    curHalf = halfOf(id.gattName || name);
+    sum('половинка', curHalf || '?');
+    sum('FF10 (оновлення)', s.map['ff10'] ? 'є' : 'немає');
+    const gp = gattProblems(s.sets);
+    sum('GATT для прошивки', gp.length ? gp.join('; ') : 'як очікує otaflash.py');
+    fillSelect();
+    log('done. Зв\'язок тримаю, поки не натиснеш «Відключити» (він може впасти сам).');
+  } catch (e) { log('error: ' + e.message); }
+  finally { busy = false; refresh(); }
+}
+
+// ---- image choice ------------------------------------------------------------------------------
+function fillSelect() {
+  const sel = $('selImg');
+  sel.innerHTML = '';
+  const o = document.createElement('option');
+  o.value = ''; o.textContent = curHalf ? '— образ з репозиторію автора (' + curHalf + ') —' : '— спершу підключи половинку —';
+  sel.appendChild(o);
+  for (const k of KNOWN_IMAGES.filter(k => k.half === curHalf)) {
+    const x = document.createElement('option');
+    x.value = k.name; x.textContent = k.name;
+    sel.appendChild(x);
+  }
+}
+
+function setImage(name, bytes, sha) {
+  $('imgInfo').innerHTML = ''; $('unkOk').checked = false; $('letter').value = '';
+  img = null;
+  if (!bytes) { refresh(); return; }
+  const k = knownBySha(sha);
+  const row = (a, b) => { const tr = document.createElement('tr'); tr.innerHTML = '<td></td><td></td>'; tr.children[0].textContent = a; tr.children[1].textContent = b; $('imgInfo').appendChild(tr); };
+  let parsed = null, problems = [], err = '';
+  try { parsed = loadImage(bytes); problems = checkImage(parsed.plain); } catch (e) { err = e.message; }
+  if (k && parsed && parsed.half !== k.half) err = 'половинка в образі не збігається з таблицею';   // cannot happen for the six
+  img = { name: k ? k.name : name, bytes, sha, known: !!k, half: parsed ? parsed.half : '', ok: !err && !problems.length };
+  row('файл', img.name);
+  row('джерело', k ? 'репозиторій автора @ ' + REPO_SHA.slice(0, 8) : 'НЕ з репозиторію автора');
+  row('SHA-256', sha);
+  row('розмір', bytes.length + ' байт');
+  if (parsed) {
+    const c = parsed.cipher;
+    row('половинка в образі', parsed.half);
+    row('CRC-16 (0x50)', crc16(c).toString(16).toUpperCase().padStart(4, '0'));
+    row('кадр 0x50', toHex(otaFrame(0x50, readyContent(c))).toUpperCase());
+    row('блоків по 400', String(blockCount(c.length, 400)));
+  }
+  row('перевірка CRC', err ? 'ВІДМОВА: ' + err : problems.length ? 'ВІДМОВА: ' + problems.join('; ') : 'усі CRC заголовка правильні');
+  log('image ' + img.name + ': ' + bytes.length + ' bytes, sha256 ' + sha + (img.ok ? ', checks OK' : ', REFUSED'));
+  refresh();
+}
+
+async function loadRepo(name) {
+  const k = KNOWN_IMAGES.find(x => x.name === name);
+  if (!k || busy) return;
+  busy = true; refresh();
+  setImage(null);
+  try {
+    const url = imageUrl(name);
+    log('fetch ' + url);
+    const r = await fetch(url, { cache: 'no-store', credentials: 'omit', redirect: 'error' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const b = new Uint8Array(await r.arrayBuffer());
+    const sha = await sha256Hex(b);
+    if (sha !== k.sha256 || b.length !== k.size) throw new Error('SHA-256 не збігається з відомим: ' + sha);
+    setImage(name, b, sha);
+  } catch (e) { log('образ не завантажено: ' + e.message); setStatus('Образ не завантажено: ' + e.message, 'bad'); }
+  finally { busy = false; refresh(); }
+}
+
+async function loadFile(f) {
+  if (!f || busy) return;
+  setImage(null);
+  if (f.size > 4 * 1024 * 1024) { setStatus('Файл завеликий для образу M12 HD.', 'bad'); return; }
+  const b = new Uint8Array(await f.arrayBuffer());
+  setImage(f.name, b, await sha256Hex(b));
+}
+
+// ---- dry run and flash: one code path ----------------------------------------------------------
+async function takeWakeLock() {
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    log('wake lock: on');
+    wakeLock.onrelease = () => log('wake lock: released');
+  } catch (e) { log('wake lock refused: ' + e.message + '. Не блокуй екран і не перемикай вкладку.'); }
+}
+
+function flashBlockers() {
+  // Why the red button is off. Empty list = allowed.
+  const out = [];
+  if (!dev) out.push('немає підключеної половинки');
+  if (!img) out.push('немає образу');
+  else {
+    if (!img.ok) out.push('образ не пройшов перевірку');
+    if (!img.known && !$('unkOk').checked) out.push('підтвердь файл не з репозиторію');
+    if (dev && dryKey !== dev.id + '|' + img.sha) out.push('спершу «Перевірка (без запису)» для цієї половинки і цього образу');
+    if ($('letter').value.trim().toUpperCase() !== img.half) out.push('введи літеру ' + img.half);
+  }
+  return out;
+}
+
+function refresh() {
+  $('bConn').disabled = $('bAll').disabled = busy;
+  $('selImg').disabled = busy || !curHalf;
+  $('fileImg').disabled = busy;
+  $('unkBox').hidden = !img || img.known;
+  $('bDry').disabled = busy || !dev || !img || !img.ok;
+  const why = flashBlockers();
+  $('bFlash').disabled = busy || why.length > 0;
+  $('flashHint').textContent = busy ? '' : why.join('; ');
+}
+
+async function session(confirm) {
+  if (busy || !dev || !img || !img.ok) return;
+  const key = dev.id + '|' + img.sha;
+  if (confirm && flashBlockers().length) return;
+  busy = true; flashing = confirm; refresh();
+  $('sum').innerHTML = ''; $('log').textContent = ''; t0 = 0;
+  setStatus(confirm ? 'ПРОШИВКА. Не закривай вкладку і не блокуй екран.' : 'Перевірка без запису…');
+  $('prog').hidden = !confirm; $('prog').value = 0; $('progTxt').textContent = '';
+  let holdOk = false;
+  try {
+    // 1. image checks first, before any radio traffic (otaflash.py:308-314)
+    const im = loadImage(img.bytes);
+    const problems = checkImage(im.plain);
+    if (problems.length) throw new Error('образ не пройшов перевірку: ' + problems.join('; '));
+    log('image ' + img.name + ': ' + im.cipher.length + ' bytes, crc ' + crc16(im.cipher).toString(16).toUpperCase().padStart(4, '0') + ', half ' + im.half + ', sha256 ' + img.sha);
+    if (confirm) {
+      await takeWakeLock();
+      if (!wakeLock) throw new Error('без блокування сну екрана прошивати не можна');
+    }
+    // 2. fresh link, GATT set check, identify (otaflash.py:317-318)
+    const s = await connectFresh();
+    if (!s) throw new Error('зв\'язок не тримається після 5 спроб');
+    const gp = gattProblems(s.sets);
+    if (gp.length) throw new Error('GATT не такий, як очікує otaflash.py: ' + gp.join('; '));
+    const id = await identify(s);
+    // 3. gates (otaflash.py:319-332)
+    const pf = preflightProblems({ imageHalf: im.half, gattName: id.gattName, advName: dev.name || '', battery: id.bat });
+    if (pf.length) throw new Error(pf.join('; '));
+    if (confirm && $('letter').value.trim().toUpperCase() !== im.half) throw new Error('літера половинки не збігається');
+    sum('половинка', im.half + ' (образ і пристрій збігаються)');
+    // 4. OTA
+    const ff11 = s.sets.ff10.find(c => c.uuid === 'ff11').c, ff12 = s.sets.ff10.find(c => c.uuid === 'ff12').c;
+    const frames = [otaFrame(0x50, readyContent(im.cipher)), otaFrame(0x51), otaFrame(0x53)].map(f => toHex(f));
+    // A write that never settles after a link drop must not hang the page: race it against the drop.
+    const lost = new Promise((_, rej) => dev.addEventListener('gattserverdisconnected',
+      () => { if (!dev.gatt.connected) rej(new Error('link lost during a write')); }, { once: true }));
+    lost.catch(() => {});
+    const guard = () => { if (!armed || !flashing) throw new Error('blocked: FF10 write outside the flash procedure'); };
+    const io = {
+      log, sleep, now: () => performance.now(),
+      connected: () => dev.gatt.connected,
+      lastOther: () => otaQ.lastOther,
+      awaitReply: (cmd, ms) => otaQ.wait(cmd, ms),
+      subscribeCtrl: async () => {
+        guard();
+        ff11.oncharacteristicvaluechanged = ev => otaQ.push('ff11', evBytes(ev));
+        await ff11.startNotifications();
+        log('notifications on FF11');
+      },
+      writeCtrl: async f => {
+        guard();
+        const h = toHex(f);
+        if (!frames.includes(h)) throw new Error('blocked FF11 write ' + h);
+        log('-> FF11 ' + h.toUpperCase());
+        await Promise.race([ff11.writeValueWithoutResponse(f), lost]);   // never writeValue(): the firmware ACKs a write request and drops it (att.py:17)
+      },
+      writeData: async b => {
+        guard();
+        if (b.length < 1 || b.length > 20) throw new Error('blocked FF12 write of ' + b.length + ' bytes');
+        await Promise.race([ff12.writeValueWithoutResponse(b), lost]);
+      },
+      progress: (sent, total, block, ts) => {
+        const sec = (performance.now() - ts) / 1000;
+        $('prog').value = sent / total;
+        $('progTxt').textContent = 'блок ' + Math.ceil(sent / block) + ' / ' + blockCount(total, block) + ', ' + sent + ' / ' + total +
+          ' байт, ' + (100 * sent / total).toFixed(1) + ' %, ' + sec.toFixed(0) + ' с, ' + (sent / Math.max(sec, 0.001)).toFixed(0) + ' Б/с';
+      },
+    };
+    otaQ.clear();
+    if (!dev.gatt.connected) throw new Error('зв\'язок упав до початку');
+    armed = confirm;
+    const res = await otaRun(io, im.cipher, !confirm);
+    armed = false;
+    if (!confirm) {
+      // Link hold test (dry run only): KR 0x31 about every second until 15 s after connect.
+      // Stage 1 saw the link drop ~4 s after the last command. This shows whether a busy link holds.
+      // At least 5 answered queries, and at least 15 s measured from the moment gatt.connect() resolved.
+      log('link hold test: 0x31 about every 1 s until 15 s after connect');
+      const since = () => ((performance.now() - tLink) / 1000).toFixed(1);
+      let answered = 0;
+      while (performance.now() - tLink < 15000 || answered < 5) {
+        if (!dev.gatt.connected) break;
+        let r = null;
+        try { r = await krSend(id.ff01, 0x31, []); } catch (e) { throw new Error('0x31: ' + e.message); }
+        if (!r) throw new Error('0x31 без відповіді під час тесту утримання (' + since() + ' с після підключення)');
+        answered++;
+        await sleep(1000);
+      }
+      if (!dev.gatt.connected) throw new Error('зв\'язок упав під час тесту утримання (' + since() + ' с після підключення). Прошивати так не можна.');
+      log('link held for ' + since() + ' s after connect, ' + answered + ' answered 0x31');
+      dryKey = key;
+      setStatus('Перевірка пройдена. Нічого не записано. Тепер можна прошити: введи літеру ' + im.half + ' і натисни ПРОШИТИ.', 'ok');
+    } else {
+      holdOk = true;
+      dryKey = '';
+      setStatus('Готово: 0x53 -> 00. Надіслано ' + res.sent + ' байт за ' + (res.ms / 1000).toFixed(0) + ' с.\n' +
+             'Тримаю зв\'язок 5 с, потім відключаю. Половинка перезавантажиться в новий образ.\n' +
+             'Версія лишиться 0.33: за нею не видно, який образ стоїть.', 'ok');
+      log('sent ' + res.sent + ' bytes. Holding the link 5 s like the app, then closing (otaflash.py:409-412).');
+      await sleep(5000);                 // a drop here is expected and harmless: the half reboots
+    }
+  } catch (e) {
+    armed = false;
+    log('STOP: ' + e.message);
+    if (e.phase === 'after50') {
+      setStatus('ЗУПИНЕНО після початку запису: ' + e.message + '\n' +
+             'Половинка має неповний образ. Не вимикай її.\n' +
+             'Запусти всю прошивку знову: введи літеру і натисни ПРОШИТИ. Автор каже, що повтор завжди допомагав.', 'bad');
+    } else if (e.phase === 'after53') {
+      setStatus('Образ надіслано, але 0x53 не підтверджено: ' + e.message + '\n' +
+             'Не вимикай половинку. Зачекай, потім натисни «Підключити Mobapad» і подивись, чи вона працює.\n' +
+             'Якщо вона не працює або ти не певен, запусти всю прошивку знову.', 'bad');
+    } else {
+      setStatus((confirm ? 'Зупинено до запису. Нічого не записано: ' : 'Перевірка не пройшла: ') + e.message, 'bad');
+    }
+  } finally {
+    armed = false; flashing = false; busy = false;
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    if (dev && dev.gatt.connected) dev.gatt.disconnect();   // like the end of the otaflash.py process
+    $('letter').value = '';
+    if (holdOk) log('done.');
+    refresh();
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!flashing) return;
+  if (document.hidden) log('УВАГА: вкладка прихована під час прошивки');
+  else if (!wakeLock || wakeLock.released) takeWakeLock();
+});
+window.addEventListener('beforeunload', e => { if (flashing) { e.preventDefault(); e.returnValue = ''; } });
+
+$('bConn').onclick = () => probe(false);
+$('bAll').onclick = () => probe(true);
+$('bDisc').onclick = () => { if (!flashing && dev && dev.gatt.connected) dev.gatt.disconnect(); };
+$('bCopy').onclick = () => navigator.clipboard.writeText($('status').textContent + '\n' + $('imgInfo').innerText + '\n' + $('sum').innerText + '\n\n' + $('log').textContent).then(() => log('(лог скопійовано)'));
+$('selImg').onchange = () => { if ($('selImg').value) loadRepo($('selImg').value); else setImage(null); };
+$('fileImg').onchange = () => { $('selImg').value = ''; loadFile($('fileImg').files[0]); };
+$('unkOk').onchange = refresh;
+$('letter').oninput = refresh;
+$('bDry').onclick = () => session(false);
+$('bFlash').onclick = () => session(true);
+refresh();
 </script>
 </body>
 </html>
