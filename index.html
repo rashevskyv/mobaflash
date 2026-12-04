@@ -17,7 +17,7 @@
 </style>
 </head>
 <body>
-<h1>mobaflash 0.1 — етап 1</h1>
+<h1>mobaflash 0.1.1 — етап 1</h1>
 <div class="note">
   Лише читання. Сторінка нічого не прошиває.<br>
   Для M12 HD вона надсилає дві команди-запити: інформація (0x84) і заряд (0x31).<br>
@@ -140,17 +140,29 @@ async function run(all) {
       : { filters: [{ namePrefix: 'Mobapad' }, { namePrefix: 'MOBAPAD' }, { namePrefix: 'M12' }, { namePrefix: 'M6' }], optionalServices: OPT });
   } catch (e) { log('Пристрій не обрано: ' + e.message); return; }
   const name = dev.name || '';
+  log('browser: ' + navigator.userAgent);
   log('device: "' + name + '"  id ' + dev.id);
   sum('назва', name || '(немає)');
-  dev.addEventListener('gattserverdisconnected', () => { log('*** зв\'язок розірвано ***'); $('bDisc').disabled = true; });
+  dev.ongattserverdisconnected = () => { log('*** зв\'язок розірвано ***'); $('bDisc').disabled = true; };
   t0 = performance.now();
   log('connecting… (натисни кнопку на половинці, якщо вона спить)');
-  let server;
-  try { server = await dev.gatt.connect(); } catch (e) { log('connect failed: ' + e.message); return; }
-  $('bDisc').disabled = false;
-  log('connected');
+  // A link that drops right after connect is retried: Android often fails the first try (GATT 133).
+  let server, map;
+  for (let a = 1; a <= 5 && !map; a++) {
+    try {
+      server = await dev.gatt.connect();
+      log('connected (спроба ' + a + ')');
+      $('bDisc').disabled = false;
+      map = await survey(server);
+      if (!dev.gatt.connected) { map = null; throw new Error('зв\'язок упав під час огляду'); }
+    } catch (e) {
+      log('спроба ' + a + ': ' + e.message);
+      if (dev.gatt.connected) dev.gatt.disconnect();
+      await sleep(1500);
+    }
+  }
+  if (!map) { sum('результат', 'зв\'язок не тримається після 5 спроб'); return; }
   try {
-    const map = await survey(server);
     if (map['180a']) await readDis(map['180a']);
     if (!isM12(name)) { log('Не M12 HD: команди не надсилаю, лише список сервісів.'); sum('результат', 'огляд готовий'); return; }
     if (!map['ff00']) { log('Немає сервісу FF00.'); return; }
